@@ -141,7 +141,9 @@ descriptions and all code are written for this project.
 - Password-manager autofill icons and dropdowns (Proton Pass, 1Password,
   LastPass, and other extensions' in-page frames) are hidden on pages Claude
   has used, so they stay out of screenshots and can't catch a stray click.
-  Your other tabs keep them.
+  Your other tabs keep them. Click or type in that page yourself (for
+  example to sign in with a passkey) and they come back there until
+  Claude's next click or keystroke on the page.
 - `zoom` has Firefox re-render the region at up to 4x, so small text stays sharp.
 - With two Firefox instances running, the last one started serves the bridge;
   the other takes over again within ~2 s when it exits.

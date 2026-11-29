@@ -291,6 +291,50 @@ assert "Autofill" not in out, out
 _, pt = call("get_page_text", tabId=tab)
 assert "page clicked" in pt and "AUTOFILLED" not in pt, pt
 
+# ...but the user's own real input (outside Claude's actions) brings it back,
+# e.g. for a passkey sign-in, and Claude's next click hides it again.
+PM_SHOWN = ("(() => { const r = document.querySelector('protonpass-root-t1');"
+            " return String(!!r && getComputedStyle(r).display !== 'none'); })()")
+if "[trusted input]" in out:
+    sys.path.insert(0, os.path.join(HERE, "..", "host"))
+    import bidi
+    call("javascript_tool", tabId=tab, action="javascript_exec",
+         text="document.documentElement.setAttribute('data-smoke-mark', 'pm'); 1")
+    time.sleep(1.5)  # past the settle window of the call above
+
+    def user_click(x, y):
+        with bidi.Bidi(*bidi.endpoint()) as b:
+            ctx = None
+            for c in b.cmd("browsingContext.getTree", {"maxDepth": 0})["contexts"]:
+                if not c.get("url", "").endswith("/pm.html"):
+                    continue
+                r = b.cmd("script.evaluate", {"expression": "document.documentElement.getAttribute('data-smoke-mark')",
+                                              "target": {"context": c["context"]}, "awaitPromise": False})
+                if r.get("result", {}).get("value") == "pm":
+                    ctx = c["context"]
+            assert ctx, "test tab not found over BiDi"
+            b.cmd("input.performActions", {"context": ctx, "actions": [{
+                "type": "pointer", "id": "mouse", "parameters": {"pointerType": "mouse"}, "actions": [
+                    {"type": "pointerMove", "x": x, "y": y, "origin": "viewport"},
+                    {"type": "pointerDown", "button": 0}, {"type": "pointerUp", "button": 0}]}]})
+            b.cmd("input.releaseActions", {"context": ctx})
+
+    user_click(100, 30)
+    time.sleep(0.5)
+    _, v = call("javascript_tool", tabId=tab, action="javascript_exec", text=PM_SHOWN)
+    assert v == "true", "password manager UI should show after the user's click: " + v
+    time.sleep(1.5)
+    user_click(100, 80)
+    time.sleep(0.3)
+    _, pt = call("get_page_text", tabId=tab)
+    assert "AUTOFILLED" in pt, pt
+    call("computer", tabId=tab, action="left_click", coordinate=[100, 30])
+    time.sleep(0.5)
+    _, v = call("javascript_tool", tabId=tab, action="javascript_exec", text=PM_SHOWN)
+    assert v == "false", "Claude's click should hide it again: " + v
+else:
+    print("(skipping user-input password manager check: no trusted input)")
+
 # console history survives same-domain navigation, resets on another domain
 call("navigate", tabId=tab, url=f"http://127.0.0.1:{port}/index.html")
 _, out = call("read_console_messages", tabId=tab, pattern="a11y page log|page warn")

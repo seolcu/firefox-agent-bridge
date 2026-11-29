@@ -806,6 +806,9 @@ const TOOLS = {
 
   async _settle({ tabId, text }) {
     await requireTab(tabId);
+    // Ends the page's "Claude is typing/clicking" hold, so the user's own
+    // input from now on shows the password manager again.
+    await callPage(tabId, "inputDone", {}).catch(() => {});
     return afterInput(tabId, text);
   },
 

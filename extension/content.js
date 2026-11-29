@@ -1047,7 +1047,7 @@
     return { w: innerWidth, h: innerHeight, dpr: devicePixelRatio, sx: scrollX, sy: scrollY, url: location.href, title: document.title };
   }
 
-  const methods = { readPage, find, pageText, click, hover, drag, type, key, scroll, scrollTo, formInput, readConsole, evalPage, viewport, attachFiles, pointOf, frameOrigin, labelAt, focusedLabel, setMark };
+  const methods = { readPage, find, pageText, click, hover, drag, type, key, scroll, scrollTo, formInput, readConsole, evalPage, viewport, attachFiles, pointOf, frameOrigin, labelAt, focusedLabel, setMark, inputDone };
 
   // alert/confirm/prompt block the page until a human answers, which used to
   // hang the tool call until the MCP timeout. Wrap them (only once Claude has
@@ -1087,11 +1087,19 @@
   // autofill icons and dropdowns over the page's fields. Claude kept clicking
   // them by accident, so once Claude touches a page they are hidden there: they
   // stay out of screenshots and can't take a click. Other tabs are untouched.
+  // When the user steps in (a real click or key press while Claude is not
+  // acting) they come back, so the user can still sign in with a passkey;
+  // Claude's next input action on the page hides them again.
   const OWN_ORIGIN = (() => { try { return browser.runtime.getURL(""); } catch (_) { return "\0"; } })();
   const FOREIGN_SEL = "[data-protonpass-role], [data-lastpass-root], [data-lastpass-icon-root], " +
     "com-1password-button, com-1password-menu, com-1password-notification";
   const FOREIGN_TAG = /^(protonpass-|com-1password-)/i;
   const HIDE = "display: none !important; visibility: hidden !important; pointer-events: none !important;";
+  // Methods that send input to the page; only these re-hide after the user stepped in.
+  const ACTING = new Set(["click", "hover", "drag", "type", "key", "scroll", "scrollTo", "formInput", "attachFiles", "labelAt", "focusedLabel"]);
+  const SETTLE_MS = 1000; // input this soon after a call is still Claude's
+  const TRUSTED_HOLD_MS = 10000; // labelAt/focusedLabel to inputDone: BiDi input is on its way
+  let agentBusy = 0, agentHoldUntil = 0;
   function isForeignUi(el) {
     if (!el || el.nodeType !== 1) return false;
     if (FOREIGN_TAG.test(el.localName) || el.matches(FOREIGN_SEL)) return true;
@@ -1101,54 +1109,94 @@
     }
     return false;
   }
+  const hiddenEls = new Set();
   function hideForeign(el) {
-    if (el.__agentBridgeHidden) return;
-    el.__agentBridgeHidden = true;
+    if (hiddenEls.has(el)) return;
     // A !important rule inside a shadow tree beats the page's, so the hiding
     // rule also goes into the element's own shadow root (with extra
     // specificity), not only into the page.
     const sr = el.openOrClosedShadowRoot || el.shadowRoot;
+    let shadowStyle = null;
     if (sr) {
-      const st = docOf(el).createElement("style");
-      st.textContent = `:host(:not(#agent-bridge-x)), :host(:not(#agent-bridge-x)) * { ${HIDE} }`;
-      sr.appendChild(st);
+      shadowStyle = docOf(el).createElement("style");
+      shadowStyle.textContent = `:host(:not(#agent-bridge-x)), :host(:not(#agent-bridge-x)) * { ${HIDE} }`;
+      sr.appendChild(shadowStyle);
     }
     // The managers revert attribute changes on their own elements; that only
     // undoes this extra layer, the stylesheets keep hiding them.
+    const prev = ["display", "pointer-events"].map((k) => [k, el.style.getPropertyValue(k), el.style.getPropertyPriority(k)]);
     try { el.style.setProperty("display", "none", "important"); el.style.setProperty("pointer-events", "none", "important"); } catch (_) { /* fine */ }
+    el.__agentBridgeUnhide = () => {
+      if (shadowStyle) shadowStyle.remove();
+      try {
+        for (const [k, v, pr] of prev) v ? el.style.setProperty(k, v, pr) : el.style.removeProperty(k);
+      } catch (_) { /* fine */ }
+    };
+    hiddenEls.add(el);
   }
   function sweepForeign(root) {
     if (isForeignUi(root)) { hideForeign(root); return; }
     if (!root.querySelectorAll) return;
     for (const el of root.querySelectorAll(`${FOREIGN_SEL}, iframe`)) if (isForeignUi(el)) hideForeign(el);
   }
-  let foreignGuard = false;
-  function guardForeignUi() {
-    if (foreignGuard) return;
-    foreignGuard = true;
+  let foreignGuard = null; // {style, observer} while hiding
+  let userStepped = false; // the user released the guard; only Claude's input re-arms it
+  function guardForeignUi(method) {
+    if (foreignGuard || (userStepped && !ACTING.has(method))) return;
+    userStepped = false;
     const st = document.createElement("style");
     st.textContent = `${FOREIGN_SEL} { ${HIDE} }`;
     (document.head || document.documentElement).appendChild(st);
     sweepForeign(document.documentElement);
-    new MutationObserver((recs) => {
+    const obs = new MutationObserver((recs) => {
       for (const r of recs) for (const n of r.addedNodes) if (n.nodeType === 1) sweepForeign(n);
       if (!st.isConnected) (document.head || document.documentElement).appendChild(st);
-    }).observe(document.documentElement, { childList: true, subtree: true });
+    });
+    obs.observe(document.documentElement, { childList: true, subtree: true });
+    foreignGuard = { style: st, observer: obs };
+    watchUser();
   }
+  function releaseForeignUi() {
+    if (!foreignGuard) return;
+    foreignGuard.observer.disconnect();
+    foreignGuard.style.remove();
+    foreignGuard = null;
+    for (const el of hiddenEls) { try { el.__agentBridgeUnhide(); } catch (_) { /* fine */ } delete el.__agentBridgeUnhide; }
+    hiddenEls.clear();
+    userStepped = true;
+  }
+  // Claude's real input comes over BiDi and is isTrusted like the user's, so
+  // tell them apart by timing: Claude's input arrives during a call or inside
+  // the hold that labelAt/focusedLabel start and inputDone ends.
+  let watchingUser = false;
+  function watchUser() {
+    if (watchingUser) return;
+    watchingUser = true;
+    const onInput = (e) => {
+      if (!e.isTrusted || !foreignGuard || agentBusy || Date.now() < agentHoldUntil) return;
+      try { releaseForeignUi(); } catch (_) { /* never break the page */ }
+    };
+    for (const t of ["pointerdown", "keydown", "touchstart"]) window.addEventListener(t, onInput, { capture: true, passive: true });
+  }
+  function inputDone() { agentHoldUntil = 0; return true; }
 
   window.__agentBridge = {
     call(method, args) {
       tracked = true;
       hookDialogs();
-      try { guardForeignUi(); } catch (_) { /* never break the page */ }
+      if (method === "labelAt" || method === "focusedLabel") agentHoldUntil = Date.now() + TRUSTED_HOLD_MS;
+      try { guardForeignUi(method); } catch (_) { /* never break the page */ }
       // Timers are suspended while a dialog is up, so fail fast instead of
       // waiting for the background's page timeout.
       if (openDialog) return Promise.resolve({ ok: false, error: dialogText(openDialog) });
+      agentBusy++;
       return new Promise((resolve) => {
         let settled = false;
         const done = (r) => {
           if (settled) return;
           settled = true;
+          agentBusy--;
+          agentHoldUntil = Math.max(agentHoldUntil, Date.now() + SETTLE_MS);
           dialogWaiter = null;
           resolve(r);
         };
