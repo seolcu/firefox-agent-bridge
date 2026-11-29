@@ -744,6 +744,15 @@ const TOOLS = {
     return callPage(tabId, "attachFiles", { ref, coordinate, files: prepared });
   },
 
+  // Clipboard contents the MCP server read with wl-paste (see PASTE_KEYS
+  // there), delivered to the focused element as a paste.
+  async _paste({ tabId, text, html, image, plain }) {
+    const tab = await requireTab(tabId);
+    const take = (f) => f && { type: f.type, b64: takeStaged(f.key) };
+    const out = await callPage(tab.id, "paste", { text: take(text), html: take(html), image: take(image), plain: !!plain });
+    return afterInput(tab.id, out);
+  },
+
   // ---- trusted mode (the MCP server sends real input over WebDriver BiDi)
   async _prepare({ tabId, token }) {
     const tab = await requireTab(tabId);

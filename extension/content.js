@@ -708,13 +708,13 @@
     return [el.value.length, el.value.length];
   }
 
-  function insertIntoField(el, text) {
+  function insertIntoField(el, text, inputType = "insertText") {
     const [s, e] = selRange(el);
     const v = el.value.slice(0, s) + text + el.value.slice(e);
-    el.dispatchEvent(new InputEvent("beforeinput", { bubbles: true, cancelable: true, composed: true, inputType: "insertText", data: text }));
+    el.dispatchEvent(new InputEvent("beforeinput", { bubbles: true, cancelable: true, composed: true, inputType, data: text }));
     setNativeValue(el, v);
     try { el.setSelectionRange(s + text.length, s + text.length); } catch (_) { /* unsupported type */ }
-    el.dispatchEvent(new InputEvent("input", { bubbles: true, composed: true, inputType: "insertText", data: text }));
+    el.dispatchEvent(new InputEvent("input", { bubbles: true, composed: true, inputType, data: text }));
   }
 
   function forwardIfFrameFocused(el) {
@@ -1007,6 +1007,61 @@
     return `Dropped ${names} on ${label(el)}${handled ? "" : " (the page did not handle the drop; a file input ref may work better)"}`;
   }
 
+  // Clipboard contents read by the MCP server (Wayland gives the clipboard only
+  // to the focused window): fire a paste event carrying them, and if the page
+  // leaves it alone, insert them the way Firefox's own paste would.
+  const b64Text = (f) => f ? new TextDecoder().decode(Uint8Array.from(atob(f.b64), (c) => c.charCodeAt(0))) : "";
+
+  // Clipboard HTML goes into the page's DOM: drop anything that could run.
+  function cleanHtml(html) {
+    const doc = new DOMParser().parseFromString(html, "text/html");
+    for (const n of doc.querySelectorAll("script,style,link,meta,base,iframe,frame,object,embed,form,input,button,textarea,select,svg,math,template,noscript")) n.remove();
+    for (const n of doc.body.querySelectorAll("*")) {
+      for (const at of Array.from(n.attributes)) {
+        const v = at.value.trim().toLowerCase();
+        if (/^on/i.test(at.name) || (/^(href|src|xlink:href|action|formaction|srcset)$/i.test(at.name) && /^(javascript|data|vbscript):/.test(v) && !/^data:image\//.test(v))) n.removeAttribute(at.name);
+      }
+    }
+    return doc.body.innerHTML;
+  }
+
+  function paste({ text, html, image, plain }) {
+    const el = deepActive() || document.body;
+    forwardIfFrameFocused(el);
+    const t = b64Text(text), h = plain ? "" : b64Text(html);
+    const W = winOf(el).wrappedJSObject || window.wrappedJSObject;
+    const dt = new W.DataTransfer();
+    if (t) dt.setData("text/plain", t);
+    if (h) dt.setData("text/html", h);
+    if (image && !plain) {
+      const bin = atob(image.b64);
+      const u8 = new W.Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
+      const parts = new W.Array();
+      parts.push(u8);
+      dt.items.add(new W.File(parts, "image." + (image.type.split("/")[1] || "png"), cloneInto({ type: image.type }, W)));
+    }
+    const ev = new W.ClipboardEvent("paste", cloneInto({ bubbles: true, cancelable: true, composed: true }, W));
+    Object.defineProperty(ev.wrappedJSObject || ev, "clipboardData", { value: dt, configurable: true });
+    const what = [t && `${t.length} chars of text`, h && "HTML", image && !plain && `an image (${image.type})`].filter(Boolean).join(" + ");
+    const where = el && el !== document.body ? label(el) : "the page";
+    if (!el.dispatchEvent(ev)) return `Pasted ${what} from the clipboard into ${where} (the page's paste handler took it)`;
+    if (isTextField(el)) {
+      if (!t) return `The clipboard holds ${what} but no text; ${where} took nothing`;
+      const v = el.tagName === "INPUT" ? t.replace(/^[\r\n]+|[\r\n]+$/g, "").replace(/\r?\n/g, " ") : t;
+      insertIntoField(el, v, "insertFromPaste");
+      return `Pasted ${v.length} chars from the clipboard into ${where}`;
+    }
+    if (el.isContentEditable) {
+      const d = docOf(el);
+      if (h) d.execCommand("insertHTML", false, cleanHtml(h));
+      else if (t) d.execCommand("insertText", false, t);
+      else return `The clipboard holds ${what}; ${where} did not take it (the page has no paste handler for it)`;
+      return `Pasted ${h ? "HTML" : t.length + " chars"} from the clipboard into ${where}`;
+    }
+    return `Sent a paste of ${what} to ${where}; nothing editable is focused, so only a paste handler would act on it`;
+  }
+
   // Helpers for trusted mode (real input sent over WebDriver BiDi).
   function labelAt({ coordinate }) {
     const el = resolveTarget({ coordinate }).el;
@@ -1044,10 +1099,10 @@
   }
 
   function viewport() {
-    return { w: innerWidth, h: innerHeight, dpr: devicePixelRatio, sx: scrollX, sy: scrollY, url: location.href, title: document.title };
+    return { w: innerWidth, h: innerHeight, dpr: devicePixelRatio, sx: scrollX, sy: scrollY, url: location.href, title: document.title, focused: document.hasFocus() };
   }
 
-  const methods = { readPage, find, pageText, click, hover, drag, type, key, scroll, scrollTo, formInput, readConsole, evalPage, viewport, attachFiles, pointOf, frameOrigin, labelAt, focusedLabel, setMark, inputDone };
+  const methods = { readPage, find, pageText, click, hover, drag, type, key, scroll, scrollTo, formInput, readConsole, evalPage, viewport, attachFiles, paste, pointOf, frameOrigin, labelAt, focusedLabel, setMark, inputDone };
 
   // alert/confirm/prompt block the page until a human answers, which used to
   // hang the tool call until the MCP timeout. Wrap them (only once Claude has

@@ -100,6 +100,16 @@ Claude Code ──stdio──> host/mcp_server.py ──unix socket──> host/
   and scrolls at a point then go over BiDi as real input, including into
   cross-origin frames, and results say `[trusted input]`. Without the server
   (port taken, API gone, or `AGENT_BRIDGE_TRUSTED=off`), input stays synthetic.
+- **Pasting on Wayland**: Wayland hands the clipboard only to the focused
+  window, so a real `ctrl+v` in a Firefox window you have left pastes nothing
+  or something stale. When Firefox does not have focus, the paste keys
+  (`ctrl+v`, `shift+Insert`, `ctrl+shift+v` for plain text) are served by the
+  bridge instead: the MCP server reads the clipboard with `wl-paste` (needs
+  `wl-clipboard` and a compositor with data-control, such as KDE or wlroots)
+  and gives the page a `paste` event carrying its text, HTML and image. If the
+  page leaves the event alone, the text (or sanitized HTML) is inserted into
+  the focused field. `AGENT_BRIDGE_PASTE=native` turns this off,
+  `AGENT_BRIDGE_PASTE=bridge` uses it even while Firefox has focus.
 - **`find`** asks a small model (`claude -p --model haiku`, about 3 s) to pick
   matching elements from the page tree. Only refs that exist in the tree are
   accepted. It falls back to keyword matching when `claude` is unavailable or

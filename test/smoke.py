@@ -4,6 +4,7 @@ Requires a running Firefox with the extension loaded."""
 import base64
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -12,6 +13,34 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 # Deterministic keyword find unless the model-based one is under test.
 if not os.environ.get("SMOKE_MODEL_FIND"):
     os.environ["AGENT_BRIDGE_FIND"] = "keyword"
+# Paste keys are served from the clipboard by the bridge (Wayland). A fake
+# wl-paste serves a test clipboard so the user's real one is never read.
+import tempfile
+CLIP = tempfile.mkdtemp()
+FAKE_WL_PASTE = r"""#!/usr/bin/env python3
+import os, sys
+d = os.path.join(os.path.dirname(os.path.abspath(__file__)), "clip")
+if not os.path.isdir(d):
+    sys.exit(1)
+if "--list-types" in sys.argv:
+    print("\n".join(t.replace("%", "/") for t in sorted(os.listdir(d))))
+else:
+    sys.stdout.buffer.write(open(os.path.join(d, sys.argv[sys.argv.index("--type") + 1].replace("/", "%")), "rb").read())
+"""
+with open(os.path.join(CLIP, "wl-paste"), "w") as f:
+    f.write(FAKE_WL_PASTE)
+os.chmod(os.path.join(CLIP, "wl-paste"), 0o755)
+
+
+def set_clip(**types):
+    shutil.rmtree(os.path.join(CLIP, "clip"), ignore_errors=True)
+    os.mkdir(os.path.join(CLIP, "clip"))
+    for t, v in types.items():
+        with open(os.path.join(CLIP, "clip", t.replace("_", "%", 1)), "wb") as f:
+            f.write(v if isinstance(v, bytes) else v.encode())
+
+
+os.environ.update(PATH=CLIP + os.pathsep + os.environ["PATH"], WAYLAND_DISPLAY="smoke-fake", AGENT_BRIDGE_PASTE="bridge")
 srv = subprocess.Popen([sys.executable, os.path.join(HERE, "..", "host", "mcp_server.py")],
                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
 seq = 0
@@ -110,6 +139,33 @@ call("computer", tabId=tab, action="key", text="Home")
 call("computer", tabId=tab, action="type", text="X")
 call("computer", tabId=tab, action="key", text="End shift+Left shift+Left Backspace")
 call("javascript_tool", tabId=tab, action="javascript_exec", text="q.value")
+
+# paste from the (fake) clipboard: plain field, contenteditable, page handler, ctrl+shift+v
+call("javascript_tool", tabId=tab, action="javascript_exec", text="q.value = ''; q.focus(); 1")
+set_clip(text_plain="pasted\nline")
+_, out = call("computer", tabId=tab, action="key", text="ctrl+a Backspace ctrl+v")
+assert "Pasted" in out, out
+_, v = call("javascript_tool", tabId=tab, action="javascript_exec", text="q.value")
+assert v == "pasted line", v
+call("javascript_tool", tabId=tab, action="javascript_exec", text="ed.textContent = ''; ed.focus(); 1")
+set_clip(text_plain="bold", text_html='<b onclick="x()">bold</b><script>window.bad=1</script>')
+call("computer", tabId=tab, action="key", text="ctrl+v")
+_, v = call("javascript_tool", tabId=tab, action="javascript_exec", text="ed.innerHTML + '|' + window.bad")
+assert v == "<b>bold</b>|undefined", v
+call("computer", tabId=tab, action="key", text="ctrl+shift+v")
+_, v = call("javascript_tool", tabId=tab, action="javascript_exec", text="ed.textContent")
+assert v == "boldbold", v
+call("javascript_tool", tabId=tab, action="javascript_exec", text=(
+    "window.got = ''; ed.addEventListener('paste', e => { e.preventDefault(); "
+    "window.got = e.clipboardData.files.length + ':' + e.clipboardData.files[0].type + ':' + e.clipboardData.files[0].size + ':' + e.clipboardData.getData('text/plain'); }, {once: true}); 1"))
+set_clip(image_png=b"\x89PNG fake", text_plain="alt")
+_, out = call("computer", tabId=tab, action="key", text="ctrl+v")
+assert "paste handler took it" in out, out
+_, v = call("javascript_tool", tabId=tab, action="javascript_exec", text="got")
+assert v == "1:image/png:9:alt", v
+shutil.rmtree(os.path.join(CLIP, "clip"))
+_, out = call("computer", tabId=tab, action="key", text="ctrl+v")
+assert "clipboard is empty" in out, out
 call("read_console_messages", tabId=tab)
 r, out = call("computer", tabId=tab, action="zoom", region=[0, 0, 200, 100])
 assert not r.get("isError") and "rendered at" in out, out
@@ -353,5 +409,6 @@ new_tab = int(out.split("Created tab ")[1].split()[0])
 _, out = call("tabs_close_mcp", tabId=new_tab)
 assert "Closed tab" in out
 call("tabs_context_mcp")
+shutil.rmtree(CLIP, ignore_errors=True)
 print("SMOKE OK")
 srv.stdin.close()

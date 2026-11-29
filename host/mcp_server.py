@@ -31,7 +31,7 @@ BIDI_START_WAIT_S = 5
 MARKER_IDLE_S = 120  # must match IDLE_MS in autoconfig/firefox-agent-bridge.cfg
 SHOT_DIR = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "firefox-agent-bridge", "screenshots")
 TIMEOUT_S = 90
-VERSION = "0.7.4"
+VERSION = "0.7.5"
 REPO_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 # Native messaging caps host->extension messages at 1 MB, so file payloads go
@@ -60,6 +60,16 @@ SECRET_PATHS = [os.path.expanduser(p) for p in (
 TRUSTED_ACTIONS = {"left_click", "right_click", "double_click", "triple_click", "hover", "left_click_drag",
                    "type", "key", "scroll"}
 ZOOM_KEYS = re.compile(r"^(ctrl|cmd|meta|control)\+(=|\+|-|_|0|plus|minus|equal)$", re.I)
+
+# On Wayland only the focused window gets the clipboard, so a real ctrl+v in
+# a Firefox window the user has left pastes nothing (or something stale).
+# Paste keys are then served by the bridge: it reads the clipboard with
+# wl-paste (no focus needed where the compositor supports data-control) and
+# hands it to the page as a paste event. AGENT_BRIDGE_PASTE=native turns that
+# off, =bridge uses it even while Firefox has focus.
+CLIP_TEXT_TYPES = ("text/plain;charset=utf-8", "UTF8_STRING", "text/plain", "STRING", "TEXT")
+CLIP_IMAGE_TYPES = ("image/png", "image/jpeg", "image/gif", "image/webp", "image/bmp")
+CLIP_TIMEOUT_S = 3
 
 TAB = {"type": "number", "description": "Tab ID from tabs_context_mcp. Must be a tab in the Firefox 'Agent' tab group."}
 COORD = {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2,
@@ -666,6 +676,70 @@ class Server:
         self.ext("_record", {"tool": "computer", "args": args, "phase": "after"})
         return [{"type": "text", "text": text}], False
 
+    # ------------------------------------------------- clipboard paste
+    def bridge_paste_wanted(self, args):
+        mode = os.environ.get("AGENT_BRIDGE_PASTE", "auto")
+        if mode == "native" or not os.environ.get("WAYLAND_DISPLAY") or not shutil.which("wl-paste"):
+            return False
+        if mode == "bridge":
+            return True
+        try:  # A focused Firefox reads the clipboard itself: keep the real keypress.
+            return not json.loads(self.ext_text("_viewport", {"tabId": args.get("tabId")})).get("focused")
+        except (ValueError, RuntimeError):
+            return True
+
+    def key_with_paste(self, args):
+        """Run a key sequence, serving its paste keys from the clipboard."""
+        combos = args["text"].split() * min(max(int(args.get("repeat") or 1), 1), 100)
+        out, run = [], []
+
+        def flush():
+            if run:
+                content, err = self.dispatch("computer", {**args, "text": " ".join(run), "repeat": 1})
+                run.clear()
+                out.extend(content)
+                return err
+            return False
+
+        for k in combos:
+            kind = paste_kind(k)
+            if not kind:
+                run.append(k)
+                continue
+            if flush():
+                return out, True
+            content, err = self.paste(args, plain=kind == "plain")
+            out.extend(content)
+            if err:
+                return out, True
+        return out, flush()
+
+    def paste(self, args, plain=False):
+        types = read_clipboard(["--list-types"])
+        if types is None:
+            return [{"type": "text", "text": "Nothing pasted: the clipboard is empty."}], False
+        types = types.decode(errors="replace").split()
+        payload, total = {"tabId": args.get("tabId"), "plain": plain}, 0
+        ttype = next((t for t in CLIP_TEXT_TYPES if t in types), None)
+        itype = next((t for t in CLIP_IMAGE_TYPES if t in types), None)
+        for field, t in (("text", ttype), ("html", None if plain else "text/html" if "text/html" in types else None),
+                         ("image", None if plain else itype)):
+            data = read_clipboard(["--type", t]) if t else None
+            if not data:
+                continue
+            total += len(data)
+            if total > MAX_UPLOAD_BYTES:
+                raise ValueError("The clipboard holds more than 10 MB; not pasted.")
+            payload[field] = {"type": t, "key": self.stage(base64.b64encode(data).decode())}
+        if not any(f in payload for f in ("text", "html", "image")):
+            return [{"type": "text", "text": "Nothing pasted: the clipboard holds no text or image "
+                                             f"(types: {', '.join(types[:8])})."}], False
+        self.ext("_record", {"tool": "computer", "args": {**args, "text": "ctrl+v"}, "phase": "before"})
+        content, err = self.ext("_paste", payload)
+        if not err:
+            self.ext("_record", {"tool": "computer", "args": {**args, "text": "ctrl+v"}, "phase": "after"})
+        return content, err
+
     def browser_tools(self, name, args):
         content, err = self.ext("_browser_info", {})
         if err:
@@ -690,6 +764,9 @@ class Server:
                 return self.upload_image(args)
             if name == "find":
                 return self.find(args)
+            if (name == "computer" and args.get("action") == "key" and isinstance(args.get("text"), str)
+                    and any(paste_kind(k) for k in args["text"].split()) and self.bridge_paste_wanted(args)):
+                return self.key_with_paste(args)
             if (name == "computer" and args.get("action") in TRUSTED_ACTIONS
                     and os.environ.get("AGENT_BRIDGE_TRUSTED") != "off"):
                 ep = self.bidi_endpoint()
@@ -705,6 +782,27 @@ class Server:
             return content, err
         except (ValueError, RuntimeError, OSError, bidi.BidiError) as e:
             return [{"type": "text", "text": str(e)}], True
+
+
+def paste_kind(combo):
+    """'paste' for ctrl+v / shift+Insert, 'plain' for ctrl+shift+v, else None."""
+    *names, key = combo.lower().split("+")
+    alias = {"control": "ctrl", "cmd": "meta", "command": "meta", "super": "meta"}
+    mods = {alias.get(m, m) for m in names}
+    if key == "v" and mods & {"ctrl", "meta"} and mods <= {"ctrl", "meta", "shift"}:
+        return "plain" if "shift" in mods else "paste"
+    if key == "insert" and mods == {"shift"}:
+        return "paste"
+    return None
+
+
+def read_clipboard(opts):
+    """wl-paste output, or None when the clipboard is empty or unreadable."""
+    try:
+        r = subprocess.run(["wl-paste", "--no-newline", *opts], capture_output=True, timeout=CLIP_TIMEOUT_S)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return r.stdout if r.returncode == 0 else None
 
 
 def write(obj):
