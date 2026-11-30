@@ -391,6 +391,28 @@ if "[trusted input]" in out:
 else:
     print("(skipping user-input password manager check: no trusted input)")
 
+# a passkey request (Proton Pass's main-world message) shows the manager's
+# prompt even though Claude, not the user, is acting on the page
+call("navigate", tabId=tab, url=f"http://127.0.0.1:{port}/pm.html")
+call("computer", tabId=tab, action="left_click", coordinate=[100, 80])
+OPEN_PM = "user.dispatchEvent(new FocusEvent('focus')); 1"
+call("javascript_tool", tabId=tab, action="javascript_exec", text=OPEN_PM)
+time.sleep(0.5)
+_, v = call("javascript_tool", tabId=tab, action="javascript_exec", text=PM_SHOWN)
+assert v == "false", "hidden before the passkey request: " + v
+call("javascript_tool", tabId=tab, action="javascript_exec",
+     text="window.postMessage({type: 'Pass::MainWorld::Message', token: 't',"
+          " request: {type: 'PASSKEY_GET', payload: {}}}, '*'); 1")
+time.sleep(0.5)
+_, v = call("javascript_tool", tabId=tab, action="javascript_exec", text=PM_SHOWN)
+assert v == "true", "passkey prompt must show: " + v
+call("computer", tabId=tab, action="left_click", coordinate=[100, 80])
+time.sleep(0.3)
+_, v = call("javascript_tool", tabId=tab, action="javascript_exec", text=PM_SHOWN)
+assert v == "true", "Claude's click must not hide the passkey prompt: " + v
+_, pt = call("get_page_text", tabId=tab)
+assert "AUTOFILLED" in pt, pt
+
 # console history survives same-domain navigation, resets on another domain
 call("navigate", tabId=tab, url=f"http://127.0.0.1:{port}/index.html")
 _, out = call("read_console_messages", tabId=tab, pattern="a11y page log|page warn")

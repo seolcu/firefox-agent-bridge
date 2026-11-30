@@ -1196,7 +1196,25 @@
   }
   let foreignGuard = null; // {style, observer} while hiding
   let userStepped = false; // the user released the guard; only Claude's input re-arms it
+  // A passkey request shows the manager's own prompt (Proton Pass: its
+  // main-world script asks its content script over window.postMessage). In a
+  // remote session nobody can click to bring it back, so the request itself
+  // lifts the hiding for a while and Claude can pick the passkey.
+  const PASSKEY_HOLD_MS = 120000;
+  let passkeyUntil = 0;
+  window.addEventListener("message", (e) => {
+    try {
+      if (e.origin !== location.origin) return;
+      const pick = (d) => d && d.type === "Pass::MainWorld::Message" && d.request && d.request.type;
+      let t = pick(e.data);
+      if (!t && e.wrappedJSObject) t = pick(e.wrappedJSObject.data);
+      if (t !== "PASSKEY_GET" && t !== "PASSKEY_CREATE") return;
+      passkeyUntil = Date.now() + PASSKEY_HOLD_MS;
+      releaseForeignUi();
+    } catch (_) { /* never break the page */ }
+  }, true);
   function guardForeignUi(method) {
+    if (Date.now() < passkeyUntil) return;
     if (foreignGuard || (userStepped && !ACTING.has(method))) return;
     userStepped = false;
     const st = document.createElement("style");

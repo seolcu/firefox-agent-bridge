@@ -153,7 +153,9 @@ descriptions and all code are written for this project.
   has used, so they stay out of screenshots and can't catch a stray click.
   Your other tabs keep them. Click or type in that page yourself (for
   example to sign in with a passkey) and they come back there until
-  Claude's next click or keystroke on the page.
+  Claude's next click or keystroke on the page. A passkey request from the
+  page (Proton Pass) also brings them back for two minutes, so Claude can
+  pick the passkey when nobody is at the computer.
 - `zoom` has Firefox re-render the region at up to 4x, so small text stays sharp.
 - With two Firefox instances running, the last one started serves the bridge;
   the other takes over again within ~2 s when it exits.
